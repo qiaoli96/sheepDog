@@ -224,6 +224,22 @@ class RobertaClassifier(nn.Module):
 
 
 def create_train_loader(contents, contents_aug1, contents_aug2, labels, fg_label, aug_fg1, aug_fg2, tokenizer, max_len, batch_size):
+    """
+    把「原文 + 2 个风格改写视图」及其标签打包成一个训练用 DataLoader。
+
+    参数（全部是位置参数，调用处 sheepdog.py 有逐项注释，换序不会报错但会掉精度）:
+        contents      list[str]     原文（视图 0）
+        contents_aug1 ndarray(N,)   改写视图 1：objective / neutral 随机各半
+        contents_aug2 ndarray(N,)   改写视图 2：emotionally_triggering / sensational 随机各半
+        labels        (N,)          真假标签 0/1，三个视图共用
+        fg_label      (N, 4)        原文的 4 维归因标签（orig_fg）
+        aug_fg1       (N, 4)        视图 1 的归因标签（mainstream_fg）
+        aug_fg2       (N, 4)        视图 2 的归因标签（tabloid_fg）
+        tokenizer / max_len / batch_size
+
+    返回:
+        DataLoader，每个 batch 含 10 个键（见 NewsDatasetAug.__getitem__）。
+    """
     ds = NewsDatasetAug(texts = contents, aug_texts1 = contents_aug1, aug_texts2 = contents_aug2, labels = np.array(labels), \
                         fg_label = fg_label, aug_fg1 = aug_fg1, aug_fg2 = aug_fg2, tokenizer=tokenizer, max_len=max_len)
     # num_workers=5 在 Linux 上没问题，Windows 上多进程 spawn 较慢，建议改 0
@@ -273,7 +289,40 @@ def train_model(tokenizer, max_len, n_epochs, batch_size, datasetname, iter):
         # 每个 epoch 重新读改写数据：文件较大（数十 MB），但每轮会重新随机混合风格，相当于额外增强
         # 返回: 两个改写视图 + 对应的 4 维归因标签
         x_train_res1, x_train_res2, y_train_fg, y_train_fg_m, y_train_fg_t = load_reframing(args.dataset_name)
-        train_loader = create_train_loader(x_train, x_train_res1, x_train_res2, y_train, y_train_fg, y_train_fg_m, y_train_fg_t, tokenizer, max_len, batch_size)
+
+        # ------------------------------------------------------------------
+        # 构造训练 DataLoader：7 个数组 + tokenizer 打包成
+        #   NewsDatasetAug(texts, aug_texts1, aug_texts2, labels, fg_label, aug_fg1, aug_fg2, tokenizer, max_len)
+        # 外面再套一层 DataLoader(batch_size=4, shuffle=True, num_workers=5)。
+        #
+        # 实参 -> Dataset 字段（与 create_train_loader 的形参严格按位置对应，不能换序）:
+        #   x_train        -> texts        原文（视图 0）        list[str]    长度 N
+        #   x_train_res1   -> aug_texts1   改写视图 1            ndarray(N,)  objective / neutral 随机各半
+        #   x_train_res2   -> aug_texts2   改写视图 2            ndarray(N,)  emotional / sensational 随机各半
+        #   y_train        -> labels       真假标签 0/1          list[int]    三个视图共用
+        #   y_train_fg     -> fg_label     原文的 4 维归因标签   (N, 4) 0/1   orig_fg
+        #   y_train_fg_m   -> aug_fg1      视图 1 的 4 维归因    (N, 4)       mainstream_fg
+        #   y_train_fg_t   -> aug_fg2      视图 2 的 4 维归因    (N, 4)       tabloid_fg
+        #   tokenizer / max_len / batch_size：分别用于分词、定长 512、每 batch 条数（4）
+        #
+        # 注意:
+        # 1) 后三个 (N,4) 数组形状完全相同，写错顺序不会报错，只会静默掉精度；
+        #    改成关键字实参可彻底避免（行为完全等价）。
+        # 2) 三个 fg 标签必须与各自视图的文本配对：load_reframing 换文本时会用同一批
+        #    replace_idx 换标签，所以这里拿到手就是配好的，不要再自己打乱顺序。
+        # 3) 构造 Dataset 不触发分词（懒加载），真正的 encode_plus 发生在 DataLoader
+        #    取 batch 时；num_workers=5 在 Windows 上建议改 0。
+        # ------------------------------------------------------------------
+        train_loader = create_train_loader(
+            x_train,          # 视图 0：原文
+            x_train_res1,     # 视图 1：objective / neutral
+            x_train_res2,     # 视图 2：emotionally_triggering / sensational
+            y_train,          # 真假标签，三视图共用
+            y_train_fg,       # 原文的归因标签
+            y_train_fg_m,     # 视图 1（主流口径）的归因标签
+            y_train_fg_t,     # 视图 2（小报口径）的归因标签
+            tokenizer, max_len, batch_size,
+        )
 
         avg_loss = []
         avg_acc = []
