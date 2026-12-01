@@ -124,27 +124,75 @@ class NewsDatasetAug(Dataset):
 
 
 class NewsDataset(Dataset):
-    """推理/评测用的简单数据集：只要原文和标签，不做任何增强。"""
+    """
+    推理/评测用的「干净版」数据集：一条新闻 + 一个真假标签，不做任何风格增强。
+
+    与训练用的 NewsDatasetAug 的分工:
+        NewsDatasetAug   原文 + 2 个 LLM 风格改写视图 + 4 维归因标签   -> 训练
+        NewsDataset      只有原文                                      -> 评测
+    两者共用同一个 tokenizer 与 max_len，保证训练/评测的词表、截断长度完全一致。
+    评测时不喂改写视图，是因为鲁棒性要看模型在「没见过的文风」上的表现，
+    而不是在训练时已经用 KL 一致性对齐过的那几种改写上。
+
+    典型用法（见 create_eval_loader）:
+        ds = NewsDataset(x_test, np.array(y_test), tokenizer, max_len=512)
+        loader = DataLoader(ds, batch_size=4, num_workers=0)   # 默认 shuffle=False
+        for batch in loader:
+            batch['input_ids']      # [B, 512]
+            batch['attention_mask'] # [B, 512]
+            batch['labels']         # [B]
+
+    注意:
+        1) texts 与 labels 必须等长且一一对应，类内不做校验；长度不一致只会在
+           取到越界索引时才 IndexError，报错位置离真正原因很远。
+        2) 本类只服务推理，所以不返回 4 维归因标签：归因头 fc_out 是训练期的辅助任务，
+           推理只取 RobertaClassifier.forward 的第二个返回值（真假 logits）。
+        3) 原始测试集与对抗测试集共用同一份 y_test（load_articles 的 'labels'），
+           因此两套指标可以直接相减，得到「被风格攻击后」的性能下降。
+    """
+
     def __init__(self, texts, labels, tokenizer, max_len):
+        # list[str]，新闻正文（对应 pkl 里的 'news' 字段）
         self.texts = texts
+        # 0 = 真 / 1 = 假；调用方已转成 np.array，这里可直接用整数下标取
         self.labels = labels
+        # RobertaTokenizer：提供 BPE 切词 + 词表映射
         self.tokenizer = tokenizer
+        # 定长 512；roberta-base 的 max_position_embeddings = 514，去掉 2 个特殊符正好 512
         self.max_len = max_len
 
     def __getitem__(self, item):
+        # 惰性编码：只有被 DataLoader 取到的那条样本才做 tokenize，
+        # 所以内存里始终只存原始字符串，而不是全量 token 张量。
         text = self.texts[item]
         label = self.labels[item]
+        # 编码 + 截断 + 补齐一次完成；所有样本都被做成等长的 max_len，便于 default_collate 直接 stack
         encoding = self.tokenizer.encode_plus(text, add_special_tokens=True, max_length=self.max_len,
                 pad_to_max_length=True, truncation=True, return_token_type_ids=False, return_attention_mask=True, return_tensors='pt')
+        # 参数含义:
+        #   add_special_tokens=True  自动加 <s> ... </s>
+        #   truncation=True          超长从右侧截掉（新闻普遍超过 512 个 subword，必然被截断）
+        #   pad_to_max_length=True   不足 512 用 <pad> 补齐。注意：这是 transformers<3.0 的旧参数名，
+        #                            4.x 上应换成 padding='max_length'，否则会被吞进 **kwargs 并触发弃用警告
+        #   attention_mask=True      必需项，缺了它 <pad> 会参与 self-attention，污染句表示
+        #   token_type_ids=False     RoBERTa 输入里没有 segment id，不生成可省一份张量
+        #   return_tensors='pt'      直接返回 Tensor，此时形状是 [1, max_len]（把单条当成 batch=1）
 
         return {
-            'news_text': text,   # 保留原文，便于人工检查误判样本
+            # 原文保留在 batch 里，模型完全不用，仅供人工检查误判样本。
+            # 注意：这是 str，default_collate 会把它拼成 list[str]；开多 worker 或 pin_memory 时要留意这份额外开销，
+            #       若不需要，改成返回索引 'idx': torch.tensor(item) 更省，回查时用 self.texts[idx] 即可。
+            'news_text': text,
+            # [1, max_len] -> [max_len]：Dataset 的约定是返回「单条」样本，
+            # 由 DataLoader 负责把 B 条 stack 成 [B, max_len]；忘了 flatten 会得到 [B, 1, max_len] 并被模型报形状错误
             'input_ids': encoding['input_ids'].flatten(),
             'attention_mask': encoding['attention_mask'].flatten(),
+            # CrossEntropyLoss 要求 target 是 int64 的类别索引（不是 one-hot），collate 后形状为 [B]
             'labels': torch.tensor(label, dtype=torch.long)
         }
 
     def __len__(self):
+        # DataLoader 用它决定一个 epoch 的 batch 数、以及 shuffle 的索引范围
         return len(self.texts)
 
 
